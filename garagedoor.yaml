@@ -1,0 +1,149 @@
+esphome:
+  name: garagedoor
+  friendly_name: garagedoor
+
+esp32:
+  board: esp32dev
+  framework:
+    type: esp-idf
+
+logger:
+  level: INFO
+  logs:
+    hoermann_bus: INFO
+
+api:
+  encryption:
+    key: "redacted"
+
+ota:
+  - platform: esphome
+    password: "redacted"
+
+wifi:
+  ssid: !secret wifi_ssid
+  password: !secret wifi_password
+  ap:
+    ssid: "Garagedoor Fallback Hotspot"
+    password: "redacted"
+
+captive_portal:
+
+uart:
+  id: uart_bus
+  tx_pin: GPIO17
+  rx_pin: GPIO16
+  baud_rate: 19200
+#  data_bits: 8
+#  parity: NONE
+#  stop_bits: 1
+#  rx_buffer_size: 1024
+
+
+globals:
+  - id: gap_ms
+    type: int
+    restore_value: false
+    initial_value: '6' 
+
+interval:
+  - interval: 2ms
+    then:
+      - lambda: |-
+          // --- helpers -------------------------------------------------------
+          auto crc8_blog = [](const uint8_t* data, int n) -> uint8_t {
+            // CRC-8 poly 0x07, init 0xF3 (as in Bouni blog) :contentReference[oaicite:4]{index=4}
+            uint8_t crc = 0xF3;
+            for (int i = 0; i < n; i++) {
+              crc ^= data[i];
+              for (int b = 0; b < 8; b++) {
+                if (crc & 0x80) crc = (uint8_t)((crc << 1) ^ 0x07);
+                else           crc = (uint8_t)(crc << 1);
+              }
+            }
+            return crc;
+          };
+
+          auto hexdump = [](char* out, size_t out_sz, const uint8_t* data, int n) {
+            int p = 0;
+            for (int i = 0; i < n && p < (int)out_sz - 4; i++) {
+              p += snprintf(out + p, out_sz - p, "%02X ", data[i]);
+            }
+          };
+
+          // --- frame capture --------------------------------------------------
+          static uint8_t buf[1024];
+          static int len = 0;
+          static uint32_t last_rx_ms = 0;
+
+          uint8_t b;
+          bool got = false;
+
+          while (id(uart_bus).available() > 0) {
+            if (!id(uart_bus).read_byte(&b)) break;
+            got = true;
+            if (len < (int)sizeof(buf)) buf[len++] = b;
+            else len = 0; // overflow -> drop
+            last_rx_ms = millis();
+          }
+
+          // flush on silence
+          if (!got && len > 0) {
+            uint32_t now = millis();
+            uint32_t quiet = now - last_rx_ms;
+            if (quiet < (uint32_t)id(gap_ms)) return;
+
+            // --- optional: drop leading 0x00 (your logs look like: 00 <addr> <cntlen> <body..> <crc>)
+            int off = 0;
+            if (len >= 6 && buf[0] == 0x00) off = 1;
+
+            int mlen = len - off;
+            const uint8_t* m = buf + off;
+
+            // Need at least: addr + cntlen + body(>=0) + crc  => min 3 bytes, but in practice >=5
+            char raw[1400];
+            char parsed[1400];
+            raw[0] = 0; parsed[0] = 0;
+
+            hexdump(raw, sizeof(raw), buf, len);
+
+            if (mlen < 4) {
+              ESP_LOGI("hoermann_bus", "RAW len=%d quiet=%lu | %s", len, (unsigned long)quiet, raw);
+              len = 0;
+              return;
+            }
+
+            uint8_t addr = m[0];
+            uint8_t cntlen = m[1];
+            uint8_t counter = (cntlen >> 4) & 0x0F;
+            uint8_t body_len = (cntlen & 0x0F);
+            int expected = 2 + body_len + 1; // addr+cntlen + body + crc
+
+            // If lengths don't match, still print raw + best-effort parse
+            bool size_ok = (expected == mlen);
+
+            uint8_t crc_rx = m[mlen - 1];
+            uint8_t crc_calc = crc8_blog(m, mlen - 1);
+            bool crc_ok = (crc_calc == crc_rx);
+
+            // build body dump
+            char body_hex[600];
+            body_hex[0] = 0;
+            if (body_len > 0 && mlen >= 3) {
+              int actual_body = mlen - 3; // remove addr,cntlen,crc
+              hexdump(body_hex, sizeof(body_hex), m + 2, actual_body);
+            }
+
+            snprintf(parsed, sizeof(parsed),
+              "addr=0x%02X counter=%u body_len=%u size_ok=%s crc_ok=%s body=[%s] crc=0x%02X calc=0x%02X",
+              addr, counter, body_len,
+              size_ok ? "Y" : "N",
+              crc_ok ? "Y" : "N",
+              body_hex, crc_rx, crc_calc
+            );
+
+            ESP_LOGI("hoermann_bus", "RAW len=%d quiet=%lu | %s", len, (unsigned long)quiet, raw);
+            ESP_LOGI("hoermann_bus", "%s", parsed);
+
+            len = 0;
+          }
